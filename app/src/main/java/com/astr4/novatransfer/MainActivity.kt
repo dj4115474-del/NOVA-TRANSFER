@@ -456,7 +456,7 @@ class MainActivity : Activity() {
         setTypeface(null, android.graphics.Typeface.BOLD)
         setBackgroundColor(color)
         setPadding(dp(12), dp(12), dp(12), dp(12))
-        setOnClickListener(action)
+        setOnClickListener { action() }
     }
 
     private fun label(text: String, size: Float, color: Int, bold: Boolean) = TextView(this).apply {
@@ -491,4 +491,5 @@ private class SimpleTextWatcher(val changed: (String) -> Unit) : android.text.Te
     override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { changed(s?.toString() ?: "") }
     override fun afterTextChanged(s: android.text.Editable?) {}
 }
+
 
