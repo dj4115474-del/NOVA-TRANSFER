@@ -2,24 +2,20 @@ package com.astr4.novatransfer
 
 import android.Manifest
 import android.app.Activity
-import android.content.BroadcastReceiver
-import android.content.ContentValues
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
+import android.app.AlertDialog
+import android.content.*
 import android.content.pm.PackageManager
 import android.database.Cursor
+import android.graphics.Color
 import android.net.Uri
-import android.net.wifi.p2p.WifiP2pConfig
-import android.net.wifi.p2p.WifiP2pDevice
-import android.net.wifi.p2p.WifiP2pDeviceList
-import android.net.wifi.p2p.WifiP2pManager
+import android.net.wifi.p2p.*
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -28,269 +24,471 @@ import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.text.DecimalFormat
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    private lateinit var manager: WifiP2pManager
+    private val bg = Color.rgb(10, 13, 21)
+    private val panel = Color.rgb(22, 27, 39)
+    private val blue = Color.rgb(42, 160, 255)
+    private val muted = Color.rgb(151, 162, 179)
+    private val white = Color.WHITE
+    private val tabs = listOf("Apps", "Photos", "Videos", "Music", "Files")
+    private var activeTab = "Apps"
+    private val selected = linkedMapOf<Uri, String>()
+    private lateinit var content: LinearLayout
+    private lateinit var tabRow: LinearLayout
+    private lateinit var statusText: TextView
+    private lateinit var wifiManager: WifiP2pManager
     private lateinit var channel: WifiP2pManager.Channel
-    private lateinit var receiver: BroadcastReceiver
-    private var receiverRegistered = false
-    private val peers = mutableListOf<WifiP2pDevice>()
-    private val io = Executors.newCachedThreadPool()
-    private var chosenFile: Uri? = null
-    private var chosenName = ""
-    private var chosenSize = 0L
-    private var connectedAddress: String? = null
-    private var isGroupOwner = false
+    private var receiver: BroadcastReceiver? = null
     private var server: ServerSocket? = null
-    private lateinit var status: TextView
-    private lateinit var peerList: LinearLayout
-    private lateinit var fileInfo: TextView
-    private lateinit var progress: ProgressBar
-    private lateinit var history: TextView
-    private val historyLines = mutableListOf<String>()
+    private val io = Executors.newSingleThreadExecutor()
+    private var peers: List<WifiP2pDevice> = emptyList()
+    private var connectedOwnerAddress: String? = null
 
+    private val permissionRequest = 701
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        buildUi()
-        manager = getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
-        channel = manager.initialize(this, mainLooper, null)
-        setupReceiver()
-        requestNeededPermissions()
+        wifiManager = getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
+        channel = wifiManager.initialize(this, mainLooper, null)
+        buildShell()
+        requestMediaPermissionsIfNeeded()
+        registerP2pReceiver()
+        showCategory(activeTab)
     }
 
-    private fun buildUi() {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFF080B12.toInt()) }
+    private fun buildShell() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(14))
+        }
+        val brand = TextView(this).apply {
+            text = "NOVA\nTRANSFER"
+            textSize = 24f
+            setTextColor(white)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        val share = TextView(this).apply {
+            text = "●  LOCAL SHARE"
+            textSize = 12f
+            setTextColor(blue)
+        }
+        header.addView(brand)
+        header.addView(share)
+        root.addView(header)
+
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            setBackgroundColor(Color.rgb(17, 29, 48))
+        }
+        hero.addView(label("TRANSFER WITHOUT LIMITS", 12f, blue, true))
+        hero.addView(space(10))
+        hero.addView(label("Share anything.\nAt local-network speed.", 25f, white, true))
+        hero.addView(space(8))
+        hero.addView(label("Send apps, photos, videos, music and files between nearby Android devices.", 14f, muted, false))
+        root.addView(hero, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+
+        tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(panel)
+        }
+        root.addView(tabRow)
+        content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(8))
+        }
         val scroll = ScrollView(this)
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(18), dp(20), dp(24)) }
-        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val brand = TextView(this).apply { text = "NOVA\nTRANSFER"; textSize = 23f; setTextColor(0xFFFFFFFF.toInt()); setTypeface(null, 1) }
-        val version = TextView(this).apply { text = "  •  LOCAL SHARE"; textSize = 10f; setTextColor(0xFF35A7FF.toInt()) }
-        top.addView(brand); top.addView(version); body.addView(top)
-        body.addView(space(16))
-        val hero = panel().apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(18), dp(18), dp(18)) }
-        hero.addView(label("TRANSFER WITHOUT LIMITS", 11f, 0xFF35A7FF.toInt(), true))
-        hero.addView(label("Move files at\nlocal-network speed.", 25f, 0xFFFFFFFF.toInt(), true))
-        hero.addView(label("No mobile data required. Connect nearby Android devices using Wi-Fi Direct.", 13f, 0xFF9AA7BA.toInt(), false))
-        body.addView(hero)
-        body.addView(space(18))
-        body.addView(sectionTitle("SEND FILES"))
-        val select = actionButton("＋   Choose file to send") { openPicker() }
-        body.addView(select)
-        fileInfo = label("No file selected", 12f, 0xFF9AA7BA.toInt(), false)
-        body.addView(fileInfo)
-        body.addView(space(14))
-        body.addView(sectionTitle("NEARBY DEVICES"))
-        status = label("Ready to discover nearby devices", 13f, 0xFF9AA7BA.toInt(), false)
-        body.addView(status)
-        body.addView(space(8))
-        body.addView(actionButton("⌕   Find nearby devices") { discoverPeers() })
-        peerList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(peerList)
-        body.addView(space(14))
-        body.addView(sectionTitle("TRANSFER STATUS"))
-        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0; progressTintList = android.content.res.ColorStateList.valueOf(0xFF35A7FF.toInt()) }
-        body.addView(progress, LinearLayout.LayoutParams(-1, dp(7)))
-        body.addView(space(6))
-        body.addView(label("Keep NOVA TRANSFER open on both devices while transferring.", 11f, 0xFF8290A5.toInt(), false))
-        body.addView(space(18))
-        body.addView(sectionTitle("RECENT TRANSFERS"))
-        history = label("Your transfer history will appear here.", 12f, 0xFF9AA7BA.toInt(), false)
-        body.addView(history)
-        body.addView(space(20))
-        body.addView(sectionTitle("TOOLS"))
-        body.addView(actionButton("Images  •  Videos  •  Audio  •  Documents") { openPicker() })
-        body.addView(actionButton("About NOVA TRANSFER & permissions") { showAbout() })
-        scroll.addView(body)
-        root.addView(scroll)
+        scroll.addView(content)
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        val send = actionButton("SEND", blue) { if (selected.isEmpty()) toast("Select at least one item") else startDiscovery() }
+        val receive = actionButton("RECEIVE", Color.rgb(35, 111, 82)) { startHosting() }
+        bottom.addView(send, LinearLayout.LayoutParams(0, dp(52), 1f).apply { rightMargin = dp(6) })
+        bottom.addView(receive, LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(6) })
+        root.addView(bottom)
+        statusText = label("Ready to share • Wi-Fi Direct", 12f, muted, false)
+        statusText.gravity = Gravity.CENTER
+        root.addView(statusText)
         setContentView(root)
+        renderTabs()
     }
 
-    private fun setupReceiver() {
+    private fun renderTabs() {
+        tabRow.removeAllViews()
+        tabs.forEach { tab ->
+            val item = TextView(this).apply {
+                text = tab
+                gravity = Gravity.CENTER
+                textSize = 13f
+                setTextColor(if (tab == activeTab) white else muted)
+                setPadding(dp(4), dp(14), dp(4), dp(14))
+                if (tab == activeTab) setBackgroundColor(Color.rgb(25, 104, 165))
+                setOnClickListener {
+                    activeTab = tab
+                    selected.clear()
+                    renderTabs()
+                    showCategory(tab)
+                }
+            }
+            tabRow.addView(item, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+    }
+
+    private fun showCategory(category: String) {
+        content.removeAllViews()
+        content.addView(label(category.uppercase(), 13f, blue, true))
+        content.addView(space(8))
+        val description = when (category) {
+            "Apps" -> "Installed applications on this device"
+            "Photos" -> "Browse image files on this device"
+            "Videos" -> "Browse video files on this device"
+            "Music" -> "Your music and audio files"
+            else -> "Documents, downloads and other files"
+        }
+        content.addView(label(description, 13f, muted, false))
+        content.addView(space(12))
+        val search = EditText(this).apply {
+            hint = "Search $category"
+            setHintTextColor(muted)
+            setTextColor(white)
+            textSize = 14f
+            setSingleLine(true)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setBackgroundColor(panel)
+        }
+        content.addView(search)
+        content.addView(space(10))
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(list)
+        val items = loadItems(category)
+        fun render(filter: String = "") {
+            list.removeAllViews()
+            val filtered = items.filter { it.second.contains(filter, true) }
+            if (filtered.isEmpty()) {
+                list.addView(label(if (items.isEmpty()) "No $category found on this device." else "No matching items.", 14f, muted, false))
+            }
+            filtered.forEach { (uri, name) ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(12), dp(12), dp(12))
+                    setBackgroundColor(panel)
+                }
+                val icon = TextView(this).apply {
+                    text = when (category) {
+                        "Photos" -> "▧"
+                        "Videos" -> "▶"
+                        "Music" -> "♫"
+                        "Apps" -> "▣"
+                        else -> "▤"
+                    }
+                    textSize = 23f
+                    setTextColor(blue)
+                    gravity = Gravity.CENTER
+                }
+                val title = TextView(this).apply {
+                    text = name
+                    textSize = 14f
+                    setTextColor(white)
+                    maxLines = 2
+                }
+                val check = CheckBox(this).apply {
+                    buttonTintList = android.content.res.ColorStateList.valueOf(blue)
+                    isChecked = selected.containsKey(uri)
+                    setOnCheckedChangeListener { _, checked ->
+                        if (checked) selected[uri] = name else selected.remove(uri)
+                        statusText.text = "${selected.size} item(s) selected"
+                    }
+                }
+                row.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)))
+                row.addView(title, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(10) })
+                row.addView(check)
+                row.setOnClickListener { check.isChecked = !check.isChecked }
+                list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(5) })
+            }
+        }
+        render()
+        search.addTextChangedListener(SimpleTextWatcher { render(it) })
+    }
+
+    private fun loadItems(category: String): List<Pair<Uri, String>> {
+        if (category == "Apps") {
+            return try {
+                packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
+                    .filter { packageManager.getLaunchIntentForPackage(it.packageName) != null }
+                    .map { Uri.parse("package:${it.packageName}") to packageManager.getApplicationLabel(it).toString() }
+                    .sortedBy { it.second.lowercase() }
+            } catch (_: Exception) { emptyList() }
+        }
+        val (collection, projection, sort) = when (category) {
+            "Photos" -> Triple(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME), "${MediaStore.Images.Media.DATE_ADDED} DESC")
+            "Videos" -> Triple(MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DISPLAY_NAME), "${MediaStore.Video.Media.DATE_ADDED} DESC")
+            "Music" -> Triple(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME), "${MediaStore.Audio.Media.DATE_ADDED} DESC")
+            else -> Triple(MediaStore.Files.getContentUri("external"),
+                arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.DISPLAY_NAME), "${MediaStore.Files.FileColumns.DATE_ADDED} DESC")
+        }
+        val result = mutableListOf<Pair<Uri, String>>()
+        try {
+            contentResolver.query(collection, projection, null, null, sort)?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(projection[0])
+                val nameCol = c.getColumnIndexOrThrow(projection[1])
+                while (c.moveToNext()) {
+                    val id = c.getLong(idCol)
+                    val name = c.getString(nameCol) ?: "Unnamed file"
+                    val uri = Uri.withAppendedPath(collection, id.toString())
+                    if (category != "Files" || name.contains(".")) result.add(uri to name)
+                }
+            }
+        } catch (_: SecurityException) { }
+        return result
+    }
+
+    private fun requestMediaPermissionsIfNeeded() {
+        val permissions = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33) {
+            permissions += Manifest.permission.READ_MEDIA_IMAGES
+            permissions += Manifest.permission.READ_MEDIA_VIDEO
+            permissions += Manifest.permission.READ_MEDIA_AUDIO
+            if (Build.VERSION.SDK_INT >= 34) permissions += Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            permissions += Manifest.permission.NEARBY_WIFI_DEVICES
+            permissions += Manifest.permission.POST_NOTIFICATIONS
+        } else {
+            permissions += Manifest.permission.READ_EXTERNAL_STORAGE
+            permissions += Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        val missing = permissions.distinct().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Allow NOVA TRANSFER access")
+                .setMessage("Allow media access so NOVA TRANSFER can display your apps and files. Nearby devices access is used to discover and connect to another phone for local sharing. Files are transferred directly between devices.")
+                .setPositiveButton("Continue") { _, _ -> requestPermissions(missing.toTypedArray(), permissionRequest) }
+                .setNegativeButton("Not now", null)
+                .show()
+        }
+    }
+
+    private fun registerP2pReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
+        }
         receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context, intent: Intent) {
-                when (intent.action) {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                        val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
+                        statusText.text = if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED) "Wi-Fi Direct is enabled" else "Turn on Wi-Fi to use local sharing"
+                    }
                     WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
-                        if (hasP2pPermission()) manager.requestPeers(channel) { list: WifiP2pDeviceList ->
-                            peers.clear(); peers.addAll(list.deviceList); renderPeers()
+                        if (hasNearbyPermission()) wifiManager.requestPeers(channel) { list ->
+                            peers = list.deviceList.toList()
+                            showPeerPicker()
                         }
                     }
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                        manager.requestConnectionInfo(channel) { info ->
-                            if (info.groupFormed && info.groupOwnerAddress != null) {
-                                connectedAddress = info.groupOwnerAddress.hostAddress
-                                isGroupOwner = info.isGroupOwner
-                                runOnUiThread {
-                                    status.text = if (isGroupOwner) "Connected • This phone is ready to receive" else "Connected • Select a file, then send to group owner"
-                                }
-                                if (isGroupOwner) startReceiverServer() else if (chosenFile != null) sendFile()
+                        wifiManager.requestConnectionInfo(channel) { info ->
+                            if (info.groupFormed && info.isGroupOwner) {
+                                startReceiverServer()
+                            } else if (info.groupFormed) {
+                                connectedOwnerAddress = info.groupOwnerAddress.hostAddress
+                                sendSelected()
                             }
                         }
                     }
-                    WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                        val enabled = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) == WifiP2pManager.WIFI_P2P_STATE_ENABLED
-                        runOnUiThread { status.text = if (enabled) "Wi-Fi Direct is enabled" else "Turn on Wi-Fi to use nearby transfer" }
-                    }
                 }
             }
         }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("DEPRECATION") registerReceiver(receiver, filter)
     }
 
-    private fun discoverPeers() {
-        if (!hasP2pPermission()) { requestNeededPermissions(); return }
-        status.text = "Searching for nearby devices…"
-        manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { status.text = "Discovery started. Keep the other device's NOVA TRANSFER open." }
-            override fun onFailure(reason: Int) { status.text = "Discovery failed: ${reasonText(reason)}. Check Wi-Fi and permissions." }
+    private fun hasNearbyPermission(): Boolean =
+        Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+
+    private fun startHosting() {
+        if (!hasNearbyPermission()) { requestMediaPermissionsIfNeeded(); toast("Allow Nearby devices, then tap RECEIVE again"); return }
+        statusText.text = "Starting local receive room…"
+        wifiManager.createGroup(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { statusText.text = "Receive room ready. Other phone: tap SEND and find this device." }
+            override fun onFailure(reason: Int) { statusText.text = "Could not create room. Check Wi-Fi and Nearby devices permission."; toast("Wi-Fi Direct error: $reason") }
         })
     }
 
-    private fun renderPeers() {
-        peerList.removeAllViews()
-        if (peers.isEmpty()) { peerList.addView(label("No devices found yet. Scan again with both phones nearby.", 12f, 0xFF8290A5.toInt(), false)); return }
-        peers.forEach { device ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(10), dp(8), dp(10)); setBackgroundColor(0xFF151C28.toInt()) }
-            val name = TextView(this).apply { text = "${device.deviceName}\n${deviceAddressState(device.status)}"; textSize = 13f; setTextColor(0xFFFFFFFF.toInt()); layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
-            val connect = Button(this).apply { text = "CONNECT"; setOnClickListener { connect(device) } }
-            row.addView(name); row.addView(connect); peerList.addView(row); peerList.addView(space(6))
+    private fun startDiscovery() {
+        if (!hasNearbyPermission()) { requestMediaPermissionsIfNeeded(); toast("Allow Nearby devices, then tap SEND again"); return }
+        if (selected.isEmpty()) { toast("Select files first"); return }
+        statusText.text = "Searching for nearby NOVA TRANSFER devices…"
+        wifiManager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { statusText.text = "Searching for nearby devices…" }
+            override fun onFailure(reason: Int) { statusText.text = "Discovery failed. Check Wi-Fi and permissions."; toast("Discovery error: $reason") }
+        })
+        wifiManager.requestPeers(channel) { list -> peers = list.deviceList.toList(); showPeerPicker() }
+    }
+
+    private fun showPeerPicker() {
+        if (peers.isEmpty()) return
+        val names = peers.map { "${it.deviceName.ifBlank { "Android device" }}  •  ${if (it.status == WifiP2pDevice.CONNECTED) "Connected" else "Available"}" }.toTypedArray()
+        runOnUiThread {
+            AlertDialog.Builder(this)
+                .setTitle("Choose receiving device")
+                .setItems(names) { _, which ->
+                    val config = WifiP2pConfig().apply { deviceAddress = peers[which].deviceAddress }
+                    statusText.text = "Connecting to ${peers[which].deviceName}…"
+                    wifiManager.connect(channel, config, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() { statusText.text = "Connecting… keep both phones nearby." }
+                        override fun onFailure(reason: Int) { toast("Connection failed: $reason") }
+                    })
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
-    }
-
-    private fun connect(device: WifiP2pDevice) {
-        if (!hasP2pPermission()) { requestNeededPermissions(); return }
-        status.text = "Connecting to ${device.deviceName}…"
-        val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress; groupOwnerIntent = 0 }
-        manager.connect(channel, config, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { status.text = "Connection requested. Accept the prompt on the other phone if shown." }
-            override fun onFailure(reason: Int) { status.text = "Could not connect: ${reasonText(reason)}" }
-        })
     }
 
     private fun startReceiverServer() {
+        if (server != null) return
         io.execute {
             try {
-                server?.close(); server = ServerSocket(8988)
+                server = ServerSocket(8988)
+                runOnUiThread { statusText.text = "Ready to receive files from nearby device." }
                 while (!server!!.isClosed) {
                     val socket = server!!.accept()
-                    io.execute { receiveFile(socket) }
+                    receiveFiles(socket)
                 }
-            } catch (_: Exception) { }
+            } catch (e: Exception) {
+                runOnUiThread { statusText.text = "Receive room closed." }
+            }
         }
     }
 
-    private fun receiveFile(socket: Socket) {
-        try {
-            socket.use { s ->
-                val input = DataInputStream(BufferedInputStream(s.getInputStream()))
-                val name = input.readUTF().replace(Regex("[^A-Za-z0-9._ -]"), "_").take(120).ifBlank { "received_file" }
-                val size = input.readLong()
-                if (size < 0 || size > 20L * 1024 * 1024 * 1024) throw IllegalArgumentException("Invalid file size")
-                val values = ContentValues().apply {
+    private fun receiveFiles(socket: Socket) {
+        socket.use { s ->
+            val input = DataInputStream(BufferedInputStream(s.getInputStream()))
+            val count = input.readInt()
+            var received = 0
+            repeat(count.coerceIn(0, 500)) {
+                val name = input.readUTF().take(240)
+                val size = input.readLong().coerceAtLeast(0)
+                val values = android.content.ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, name)
-                    put(MediaStore.Downloads.MIME_TYPE, contentResolver.getType(Uri.parse("content://unknown/$name")) ?: "application/octet-stream")
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NOVA TRANSFER")
-                    put(MediaStore.Downloads.IS_PENDING, 1)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                    if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Downloads.IS_PENDING, 1)
                 }
-                val outUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw IllegalStateException("Cannot create destination file")
-                try {
-                    contentResolver.openOutputStream(outUri)?.use { output ->
-                        val buffer = ByteArray(64 * 1024); var remaining = size
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        val buffer = ByteArray(64 * 1024)
+                        var remaining = size
                         while (remaining > 0) {
                             val read = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                            if (read < 0) throw java.io.EOFException("Transfer interrupted")
-                            output.write(buffer, 0, read); remaining -= read
-                            val percent = if (size == 0L) 100 else ((size - remaining) * 100 / size).toInt()
-                            runOnUiThread { progress.progress = percent; status.text = "Receiving $name • $percent%" }
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                            remaining -= read
                         }
-                    } ?: throw IllegalStateException("Cannot open destination")
-                    contentResolver.update(outUri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-                } catch (e: Exception) { contentResolver.delete(outUri, null, null); throw e }
-                addHistory("Received: $name (${humanSize(size)})")
-                runOnUiThread { progress.progress = 100; status.text = "Received $name • saved in Downloads/NOVA TRANSFER" }
+                    }
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        values.clear()
+                        values.put(MediaStore.Downloads.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                    }
+                    received++
+                }
             }
-        } catch (e: Exception) { runOnUiThread { status.text = "Receive failed: ${e.message ?: "connection error"}" } }
+            runOnUiThread { statusText.text = "Received $received file(s) in Downloads/NOVA TRANSFER." }
+        }
     }
 
-    private fun sendFile() {
-        val uri = chosenFile ?: return
-        val host = connectedAddress ?: run { status.text = "Connect to a nearby device first"; return }
-        if (isGroupOwner) { status.text = "This phone is the group owner and is in receive mode. Select the other phone to send."; return }
-        status.text = "Sending $chosenName…"; progress.progress = 0
+    private fun sendSelected() {
+        val address = connectedOwnerAddress ?: run { toast("Connect to a receiving device first"); return }
+        val entries = selected.toList()
         io.execute {
             try {
                 Socket().use { socket ->
-                    socket.connect(InetSocketAddress(host, 8988), 12000); socket.soTimeout = 30000
-                    val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
-                    output.writeUTF(chosenName); output.writeLong(chosenSize)
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        val buffer = ByteArray(64 * 1024); var sent = 0L
-                        while (true) {
-                            val count = input.read(buffer); if (count < 0) break
-                            output.write(buffer, 0, count); sent += count
-                            val percent = if (chosenSize == 0L) 100 else (sent * 100 / chosenSize).toInt()
-                            runOnUiThread { progress.progress = percent; status.text = "Sending $chosenName • $percent%" }
-                        }
-                        output.flush()
-                    } ?: throw IllegalStateException("Cannot read selected file")
+                    socket.connect(InetSocketAddress(address, 8988), 12000)
+                    val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
+                    out.writeInt(entries.size)
+                    entries.forEach { (uri, name) ->
+                        val source = if (uri.scheme == "package") {
+                            val packageName = uri.schemeSpecificPart
+                            val appInfo = packageManager.getApplicationInfo(packageName, 0)
+                            java.io.FileInputStream(appInfo.sourceDir)
+                        } else {
+                            contentResolver.openInputStream(uri)
+                        } ?: throw IllegalStateException("Cannot read $name")
+                        val bytes = source.use { it.readBytes() }
+                        out.writeUTF(if (name.endsWith(".apk", true)) name else if (uri.scheme == "package") "$name.apk" else name)
+                        out.writeLong(bytes.size.toLong())
+                        out.write(bytes)
+                        out.flush()
+                    }
+                    runOnUiThread { statusText.text = "Sent ${entries.size} file(s) successfully." }
                 }
-                addHistory("Sent: $chosenName (${humanSize(chosenSize)})")
-                runOnUiThread { progress.progress = 100; status.text = "Sent $chosenName" }
-            } catch (e: Exception) { runOnUiThread { status.text = "Send failed: ${e.message ?: "connection error"}" } }
+            } catch (e: Exception) {
+                runOnUiThread { statusText.text = "Transfer failed: ${e.message ?: "connection lost"}" }
+            }
         }
     }
 
-    private fun inspectFile(uri: Uri) {
-        chosenFile = uri
-        val cursor: Cursor? = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE), null, null, null)
-        cursor?.use { if (it.moveToFirst()) { chosenName = it.getString(0) ?: "shared_file"; chosenSize = if (it.isNull(1)) 0L else it.getLong(1) } }
-        if (chosenName.isBlank()) chosenName = "shared_file"
-        fileInfo.text = "$chosenName  •  ${humanSize(chosenSize)}"
-        if (connectedAddress != null && !isGroupOwner) sendFile() else status.text = "File selected. Connect to a nearby device to send it."
+    private fun actionButton(text: String, color: Int, action: () -> Unit) = TextView(this).apply {
+        this.text = text
+        textSize = 14f
+        setTextColor(white)
+        gravity = Gravity.CENTER
+        setTypeface(null, android.graphics.Typeface.BOLD)
+        setBackgroundColor(color)
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+        setOnClickListener(action)
     }
 
-    private fun openPicker() { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { type = "*/*"; addCategory(Intent.CATEGORY_OPENABLE); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }, 410) }
-
-    @Deprecated("Activity result callback")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 410 && resultCode == RESULT_OK) data?.data?.let { inspectFile(it) }
+    private fun label(text: String, size: Float, color: Int, bold: Boolean) = TextView(this).apply {
+        this.text = text
+        textSize = size
+        setTextColor(color)
+        if (bold) setTypeface(null, android.graphics.Typeface.BOLD)
     }
 
-    private fun requestNeededPermissions() {
-        val needed = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= 33) {
-            if (checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.POST_NOTIFICATIONS)
-        } else if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        if (needed.isNotEmpty()) requestPermissions(needed.toTypedArray(), 400)
+    private fun space(height: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(height)) }
+
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try { receiver?.let { unregisterReceiver(it) } } catch (_: Exception) { }
+        try { server?.close() } catch (_: Exception) { }
+        io.shutdownNow()
     }
 
-    private fun hasP2pPermission(): Boolean = if (Build.VERSION.SDK_INT >= 33) checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED else checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-
-    private fun showAbout() { android.app.AlertDialog.Builder(this).setTitle("NOVA TRANSFER").setMessage("Version 1.0.0\n\nTransfers use Android Wi-Fi Direct and a local TCP connection. No cloud account or mobile data is required.\n\nReceived files are saved to Downloads/NOVA TRANSFER. Keep the app open during transfers. Both devices must have Wi-Fi enabled and grant nearby-device permission.").setPositiveButton("OK", null).show() }
-    private fun addHistory(line: String) { runOnUiThread { historyLines.add(0, line); while (historyLines.size > 12) historyLines.removeAt(historyLines.lastIndex); history.text = historyLines.joinToString("\n") } }
-    private fun panel() = LinearLayout(this).apply { setBackgroundColor(0xFF111A29.toInt()) }
-    private fun sectionTitle(s: String) = label(s, 11f, 0xFF35A7FF.toInt(), true)
-    private fun label(s: String, size: Float, color: Int, bold: Boolean) = TextView(this).apply { text = s; textSize = size; setTextColor(color); if (bold) setTypeface(null, 1); setPadding(0, dp(5), 0, dp(5)) }
-    private fun actionButton(s: String, action: () -> Unit) = Button(this).apply { text = s; isAllCaps = false; textSize = 13f; setOnClickListener { action() } }
-    private fun space(h: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(h)) }
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun humanSize(n: Long): String { if (n < 1024) return "$n B"; val units = arrayOf("KB", "MB", "GB", "TB"); var x = n.toDouble(); var i = -1; do { x /= 1024.0; i++ } while (x >= 1024 && i < units.lastIndex); return "${DecimalFormat("#.##").format(x)} ${units[i]}" }
-    private fun reasonText(reason: Int) = when (reason) { WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported"; WifiP2pManager.BUSY -> "Wi-Fi Direct busy"; WifiP2pManager.ERROR -> "system error"; else -> "code $reason" }
-    private fun deviceAddressState(s: Int) = when (s) { WifiP2pDevice.AVAILABLE -> "Available"; WifiP2pDevice.CONNECTED -> "Connected"; WifiP2pDevice.INVITED -> "Invited"; WifiP2pDevice.FAILED -> "Failed"; else -> "Unavailable" }
-
-    override fun onResume() {
-        super.onResume()
-        val filter = IntentFilter().apply { addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION); addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION); addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION); addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION) }
-        if (!receiverRegistered) {
-            if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            else { @Suppress("DEPRECATION") registerReceiver(receiver, filter) }
-            receiverRegistered = true
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == permissionRequest) {
+            showCategory(activeTab)
+            if (!hasNearbyPermission()) toast("Nearby devices permission is needed for Wi-Fi Direct sharing.")
         }
     }
-    override fun onPause() { super.onPause(); if (receiverRegistered) { unregisterReceiver(receiver); receiverRegistered = false } }
-    override fun onDestroy() { super.onDestroy(); try { server?.close() } catch (_: Exception) {}; io.shutdownNow() }
-
 }
+
+private class SimpleTextWatcher(val changed: (String) -> Unit) : android.text.TextWatcher {
+    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { changed(s?.toString() ?: "") }
+    override fun afterTextChanged(s: android.text.Editable?) {}
+}
+
